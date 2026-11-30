@@ -16,7 +16,7 @@ jobs:
         run: brew update
 
       - name: Build formula for bottling
-        run: brew install --build-bottle "${{ inputs.formula }}"
+        run: brew install --build-bottle --build-from-source "${{ inputs.formula }}"
 
       - name: Package bottle
         run: |
