@@ -1,0 +1,32 @@
+name: Build Intel Sequoia Bottle
+
+on:
+  workflow_dispatch:
+    inputs:
+      formula:
+        description: "Homebrew formula name (e.g. ffmpeg, ripgrep)"
+        required: true
+        type: string
+
+jobs:
+  bottle:
+    runs-on: macos-15-intel
+    steps:
+      - name: Update Homebrew
+        run: brew update
+
+      - name: Build formula for bottling
+        run: brew install --build-bottle "${{ inputs.formula }}"
+
+      - name: Package bottle
+        run: |
+          mkdir -p bottles
+          cd bottles
+          brew bottle --no-rebuild "${{ inputs.formula }}"
+
+      - name: Upload bottle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bottle-${{ inputs.formula }}
+          path: bottles/*.tar.gz
+          retention-days: 7
