@@ -1,10 +1,10 @@
-name: Build Intel Sequoia Bottle
+name: Build Intel Sequoia Bottles
 
 on:
   workflow_dispatch:
     inputs:
-      formula:
-        description: "Homebrew formula name (e.g. fontconfig, ffmpeg)"
+      formulas:
+        description: "Space-separated Homebrew formulas (e.g. fontconfig ffmpeg ripgrep)"
         required: true
         type: string
 
@@ -15,51 +15,69 @@ jobs:
       - name: Update Homebrew
         run: brew update
 
-      - name: Build formula and missing runtime dependency bottles
+      - name: Build formulas and missing runtime dependency bottles
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           mkdir -p bottles
-          echo "#!/usr/bin/env bash" > bottles/install.sh
-          echo "set -e" >> bottles/install.sh
+          cat << 'EOF' > bottles/install.sh
+          #!/usr/bin/env bash
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          EOF
 
-          # Runtime dependencies in topological order, plus the target formula
-          PACKAGES=$(brew deps --topological "${{ inputs.formula }}")
-          PACKAGES="${PACKAGES} ${{ inputs.formula }}"
+          # Combine all runtime deps (union, topological order) + target formulas, deduplicated
+          read -ra TARGETS <<< "${{ inputs.formulas }}"
+          DEPS=$(brew deps --union --topological "${TARGETS[@]}" || true)
+          PACKAGES=$(printf "%s\n" $DEPS "${TARGETS[@]}" | awk 'NF && !seen[$0]++')
+
+          echo "==> Build queue:"
+          echo "$PACKAGES"
 
           for pkg in $PACKAGES; do
-            # Skip bottling if Homebrew already has an official Sequoia or :all bottle
             HAS_BOTTLE=$(brew info --json=v2 "$pkg" | jq -r '.formulae[0].bottle.stable.files | has("sequoia") or has("all")')
             if [ "$HAS_BOTTLE" = "true" ]; then
-              echo "==> $pkg already has an official bottle, installing normally..."
-              brew install "$pkg" || true
+              echo "==> $pkg has an official bottle, installing/upgrading normally..."
+              brew upgrade "$pkg" 2>/dev/null || brew install "$pkg" || true
               continue
             fi
 
-            echo "==> Building dependencies for $pkg from source..."
-            brew install --only-dependencies --build-from-source "$pkg"
+            echo "==> Building missing dependencies for $pkg..."
+            if ! HOMEBREW_NO_INSTALL_UPGRADE=1 brew install --only-dependencies --build-from-source "$pkg"; then
+              echo "FAILED (deps): $pkg" >> bottles/failed.txt
+              continue
+            fi
 
             echo "==> Building $pkg for bottling..."
             brew uninstall --ignore-dependencies --force "$pkg" 2>/dev/null || true
-            brew install --build-bottle "$pkg"
+            if ! HOMEBREW_NO_INSTALL_UPGRADE=1 brew install --build-bottle "$pkg"; then
+              echo "FAILED (build): $pkg" >> bottles/failed.txt
+              continue
+            fi
 
             echo "==> Packaging bottle for $pkg..."
-            (
-              cd bottles
-              brew bottle --no-rebuild "$pkg"
-            )
-
-            SHORT_NAME="${pkg##*/}"
-            BOTTLE_FILE=$(ls "bottles/${SHORT_NAME}"--*.bottle.tar.gz | head -n 1 | xargs basename)
-            echo "brew install \"./${BOTTLE_FILE}\"" >> bottles/install.sh
+            if (cd bottles && brew bottle --no-rebuild "$pkg"); then
+              SHORT_NAME="${pkg##*/}"
+              BOTTLE_FILE=$(ls -t "bottles/${SHORT_NAME}"--*.bottle.tar.gz | head -n 1 | xargs basename)
+              echo "brew install \"./${BOTTLE_FILE}\"" >> bottles/install.sh
+            else
+              echo "FAILED (bottle): $pkg" >> bottles/failed.txt
+            fi
           done
 
           chmod +x bottles/install.sh
 
+          if [ -f bottles/failed.txt ]; then
+            echo "==> Some formulas failed:"
+            cat bottles/failed.txt
+          fi
+
       - name: Upload bottle artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bottle-${{ inputs.formula }}
+          name: bottles-${{ github.run_number }}
           path: bottles/
           retention-days: 7
