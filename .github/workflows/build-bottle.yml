@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       formula:
-        description: "Homebrew formula name (e.g. ffmpeg, ripgrep)"
+        description: "Homebrew formula name (e.g. fontconfig, ffmpeg)"
         required: true
         type: string
 
@@ -15,18 +15,51 @@ jobs:
       - name: Update Homebrew
         run: brew update
 
-      - name: Build formula for bottling
-        run: brew install --build-bottle "${{ inputs.formula }}"
-
-      - name: Package bottle
+      - name: Build formula and missing runtime dependency bottles
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           mkdir -p bottles
-          cd bottles
-          brew bottle --no-rebuild "${{ inputs.formula }}"
+          echo "#!/usr/bin/env bash" > bottles/install.sh
+          echo "set -e" >> bottles/install.sh
+
+          # Runtime dependencies in topological order, plus the target formula
+          PACKAGES=$(brew deps --topological "${{ inputs.formula }}")
+          PACKAGES="${PACKAGES} ${{ inputs.formula }}"
+
+          for pkg in $PACKAGES; do
+            # Skip bottling if Homebrew already has an official Sequoia or :all bottle
+            HAS_BOTTLE=$(brew info --json=v2 "$pkg" | jq -r '.formulae[0].bottle.stable.files | has("sequoia") or has("all")')
+            if [ "$HAS_BOTTLE" = "true" ]; then
+              echo "==> $pkg already has an official bottle, installing normally..."
+              brew install "$pkg" || true
+              continue
+            fi
+
+            echo "==> Building dependencies for $pkg from source..."
+            brew install --only-dependencies --build-from-source "$pkg"
+
+            echo "==> Building $pkg for bottling..."
+            brew uninstall --ignore-dependencies --force "$pkg" 2>/dev/null || true
+            brew install --build-bottle "$pkg"
+
+            echo "==> Packaging bottle for $pkg..."
+            (
+              cd bottles
+              brew bottle --no-rebuild "$pkg"
+            )
+
+            SHORT_NAME="${pkg##*/}"
+            BOTTLE_FILE=$(ls "bottles/${SHORT_NAME}"--*.bottle.tar.gz | head -n 1 | xargs basename)
+            echo "brew install \"./${BOTTLE_FILE}\"" >> bottles/install.sh
+          done
+
+          chmod +x bottles/install.sh
 
       - name: Upload bottle artifact
         uses: actions/upload-artifact@v4
         with:
           name: bottle-${{ inputs.formula }}
-          path: bottles/*.tar.gz
+          path: bottles/
           retention-days: 7
